@@ -22,16 +22,21 @@ A Python Telegram bot that collects **all available read-only data** from the of
 
 | Command | Description |
 |---|---|
-| `/start` | Open interactive inline button menu |
-| `/report [days]` | Executive summary + complete analysis ZIP bundle (default `90` days) |
-| `/export [days]` | Download complete analysis ZIP bundle (`full_report.json`, `summary.md`, all CSVs) |
-| `/export5m` | Complete ZIP bundle including 5-minute intraday stats (last 3 days) |
-| `/json [days]` | Download standalone `full_report.json` |
-| `/csv` | Download standalone `ads_overview.csv` |
+| `/start` | Open interactive inline button menu (Clean & Raw buttons) |
+| `/report [days]` | Executive summary + **Clean** ZIP without zero rows/empty cols (default `90` days) |
+| `/export [days]` | **Clean** analysis ZIP (`full_report.json`, `summary.md`, pruned CSVs) |
+| `/export5m` | **Clean** ZIP including 5-minute intraday stats (last 3 days, no zero rows) |
+| `/report_raw [days]` | Executive summary + **Raw** full ZIP keeping all zero rows & reference lists |
+| `/export_raw [days]` | **Raw** full ZIP keeping all zero rows & empty columns |
+| `/export5m_raw` | **Raw** full ZIP including all 5-minute rows (with zeros) |
+| `/json [days]` | **Clean** JSON snapshot (no zero rows) |
+| `/json_raw [days]` | **Raw** JSON snapshot (with all zero rows) |
+| `/csv` | Download ads overview CSV (Excel-ready UTF-8 BOM) |
 | `/account` | Account balances, profile info, and live API endpoint coverage |
 | `/ads` | Performance leaderboard for all ads with inspect buttons |
 | `/ad <id>` | Deep dive on a single ad (copy, targeting, schedule, KPIs, recent trend, transactions) |
-| `/stats [days]` | Account daily performance table (default `14` days) |
+| `/stats [days]` | Active daily performance table (zero days hidden, default `14` days) |
+| `/stats_raw [days]` | All daily stats including zero-activity days |
 | `/monthly` | Monthly totals across all active months (including deleted ads) |
 | `/transactions` | Account financial ledger summary |
 | `/help` | Show all commands |

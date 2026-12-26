@@ -39,15 +39,18 @@ logger = logging.getLogger(__name__)
 
 BOT_COMMANDS = [
     BotCommand("start", "Open main menu"),
-    BotCommand("report", "Full summary + analysis ZIP bundle [days]"),
-    BotCommand("export", "Download complete ZIP (CSV + JSON + MD) [days]"),
-    BotCommand("export5m", "Complete ZIP including 5-min intraday stats (3d)"),
-    BotCommand("json", "Download full raw + enriched JSON [days]"),
+    BotCommand("report", "Clean summary + ZIP without zero rows [days]"),
+    BotCommand("export", "Clean analysis ZIP (no zero rows/empty cols) [days]"),
+    BotCommand("export5m", "Clean ZIP + 5-min intraday stats (no zeros)"),
+    BotCommand("export_raw", "Full raw ZIP keeping all zero rows & empty cols [days]"),
+    BotCommand("json", "Clean JSON snapshot (no zero rows) [days]"),
+    BotCommand("json_raw", "Raw JSON snapshot (with all zero rows) [days]"),
     BotCommand("csv", "Download ads overview CSV"),
     BotCommand("account", "Account balances, profile & API coverage"),
     BotCommand("ads", "All ads performance leaderboard"),
     BotCommand("ad", "Inspect a single ad by ID (/ad <id>)"),
-    BotCommand("stats", "Account daily stats table [days]"),
+    BotCommand("stats", "Active daily stats (zero days hidden) [days]"),
+    BotCommand("stats_raw", "All daily stats including zero days [days]"),
     BotCommand("monthly", "Monthly breakdown (incl. deleted ads)"),
     BotCommand("transactions", "Account financial ledger summary"),
     BotCommand("help", "Show all commands"),
@@ -58,12 +61,16 @@ def _main_menu_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("📊 Full Report + ZIP (90d)", callback_data="act:report:90"),
+                InlineKeyboardButton("✨ Clean Report + ZIP (no 0s)", callback_data="act:report:90"),
             ],
             [
-                InlineKeyboardButton("📦 ZIP (30d)", callback_data="act:export:30"),
-                InlineKeyboardButton("📦 ZIP (365d)", callback_data="act:export:365"),
-                InlineKeyboardButton("⏱️ ZIP + 5m", callback_data="act:export5m:30"),
+                InlineKeyboardButton("📦 Clean ZIP (30d)", callback_data="act:export:30"),
+                InlineKeyboardButton("📦 Clean ZIP (365d)", callback_data="act:export:365"),
+                InlineKeyboardButton("⏱️ Clean + 5m", callback_data="act:export5m:30"),
+            ],
+            [
+                InlineKeyboardButton("🗂️ Raw Full ZIP (with 0s)", callback_data="act:export_raw:90"),
+                InlineKeyboardButton("📄 Clean JSON", callback_data="act:json:90"),
             ],
             [
                 InlineKeyboardButton("📣 All Ads", callback_data="act:ads"),
@@ -73,7 +80,6 @@ def _main_menu_keyboard() -> InlineKeyboardMarkup:
             [
                 InlineKeyboardButton("🧾 Ledger", callback_data="act:transactions"),
                 InlineKeyboardButton("👤 Account & API", callback_data="act:account"),
-                InlineKeyboardButton("📄 Full JSON", callback_data="act:json:90"),
             ],
         ]
     )
@@ -153,12 +159,14 @@ async def _run_full_report(
     include_5min: bool = False,
     send_summary: bool = True,
     send_zip: bool = True,
+    remove_zeros: bool = True,
 ) -> None:
     chat = update.effective_chat
     if not chat:
         return
+    mode_label = "clean (no zero rows)" if remove_zeros else "raw (incl. all zero rows)"
     status_msg = await chat.send_message(
-        f"⏳ Collecting complete Telegram Ads data ({days}d daily"
+        f"⏳ Collecting Telegram Ads data — {mode_label} ({days}d daily"
         f"{' + 3d 5-min' if include_5min else ''})..."
     )
     await chat.send_action(ChatAction.TYPING)
@@ -169,7 +177,8 @@ async def _run_full_report(
             client=client,
             days=days,
             include_5min=include_5min,
-            include_reference_lists=True,
+            include_reference_lists=not remove_zeros,
+            remove_zeros=remove_zeros,
         )
         await status_msg.delete()
 
@@ -180,16 +189,23 @@ async def _run_full_report(
             await chat.send_action(ChatAction.UPLOAD_DOCUMENT)
             filename, zip_bytes = build_export_zip(snapshot)
             meta = snapshot.get("meta") or {}
+            removed = (meta.get("removed_zero_rows") or {}).get("total_removed", 0)
+            mode_note = (
+                f"✨ Clean mode: <b>{removed:,}</b> zero-activity rows &amp; empty cols removed"
+                if remove_zeros
+                else "🗂️ Raw mode: all zero-activity rows &amp; reference lists kept"
+            )
             caption = (
-                f"📦 <b>Complete Telegram Ads Analysis Bundle</b>\n"
+                f"📦 <b>Telegram Ads Analysis Bundle</b>\n"
+                f"{mode_note}\n"
                 f"• Ads: <b>{len(snapshot.get('ads') or [])}</b> | "
-                f"Daily rows: <b>{len(snapshot.get('ad_daily_stats') or [])}</b> | "
+                f"Active daily rows: <b>{len(snapshot.get('ad_daily_stats') or [])}</b> | "
                 f"Monthly rows: <b>{len(snapshot.get('monthly_reports') or [])}</b>\n"
                 f"• Account txs: <b>{len(snapshot.get('account_transactions') or [])}</b> | "
                 f"Ad txs: <b>{len(snapshot.get('ad_transactions') or [])}</b>\n"
-                f"• Includes: <code>full_report.json</code>, <code>summary.md</code>, and UTF-8 CSVs"
-                f"{' (incl. 5-min intraday)' if include_5min else ''}\n"
-                f"• Fetched in {meta.get('fetch_duration_sec', 0)}s"
+                f"• Includes: <code>full_report.json</code>, <code>summary.md</code>, UTF-8 CSVs"
+                f"{' (incl. 5-min)' if include_5min else ''}\n"
+                f"• Fetched in {meta.get('fetch_duration_sec', 0)}s ({len(zip_bytes) / 1024:.1f} KB)"
             )
             await _send_document(update, filename, zip_bytes, caption)
     except TelegramAdsAPIError as exc:
@@ -199,22 +215,36 @@ async def _run_full_report(
         await status_msg.edit_text(f"❌ Failed to generate report: {exc}")
 
 
-async def _run_json_export(update: Update, context: ContextTypes.DEFAULT_TYPE, days: int = 90) -> None:
+async def _run_json_export(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    days: int = 90,
+    remove_zeros: bool = True,
+) -> None:
     chat = update.effective_chat
     if not chat:
         return
-    status_msg = await chat.send_message(f"⏳ Fetching full JSON snapshot ({days}d)...")
+    mode_label = "clean (no zeros)" if remove_zeros else "raw (with zeros)"
+    status_msg = await chat.send_message(f"⏳ Fetching {mode_label} JSON snapshot ({days}d)...")
     try:
         client = _get_client(context)
-        snapshot = await collect_full_snapshot(client=client, days=days, include_5min=False)
+        snapshot = await collect_full_snapshot(
+            client=client,
+            days=days,
+            include_5min=False,
+            include_reference_lists=not remove_zeros,
+            remove_zeros=remove_zeros,
+        )
         filename, data = build_json_export(snapshot)
+        removed = ((snapshot.get("meta") or {}).get("removed_zero_rows") or {}).get("total_removed", 0)
         await status_msg.delete()
         await chat.send_action(ChatAction.UPLOAD_DOCUMENT)
+        extra = f", {removed:,} zero rows removed" if remove_zeros else ", all zero rows kept"
         await _send_document(
             update,
             filename,
             data,
-            f"📄 <b>Full Telegram Ads JSON Snapshot</b> ({days}d, {len(data) / 1024:.1f} KB)",
+            f"📄 <b>Telegram Ads JSON Snapshot</b> ({days}d{extra}, {len(data) / 1024:.1f} KB)",
         )
     except Exception as exc:
         logger.exception("Error generating JSON export")
@@ -326,7 +356,12 @@ async def _run_single_ad(update: Update, context: ContextTypes.DEFAULT_TYPE, ad_
         await status_msg.edit_text(f"❌ Failed to fetch Ad #{ad_id}: {exc}")
 
 
-async def _run_daily_stats(update: Update, context: ContextTypes.DEFAULT_TYPE, days: int = 14) -> None:
+async def _run_daily_stats(
+    update: Update,
+    context: ContextTypes.DEFAULT_TYPE,
+    days: int = 14,
+    remove_zeros: bool = True,
+) -> None:
     chat = update.effective_chat
     if not chat:
         return
@@ -340,7 +375,12 @@ async def _run_daily_stats(update: Update, context: ContextTypes.DEFAULT_TYPE, d
         await status_msg.delete()
         await _send_html(
             update,
-            format_daily_stats(rows, currency=str(acct.get("currency") or ""), days_label=days),
+            format_daily_stats(
+                rows,
+                currency=str(acct.get("currency") or ""),
+                days_label=days,
+                remove_zeros=remove_zeros,
+            ),
         )
     except Exception as exc:
         logger.exception("Error fetching daily stats")
@@ -401,9 +441,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         "📊 <b>Telegram Ads Analytics &amp; Report Bot</b>\n\n"
         "Pulls <b>every available metric</b> from the official Telegram Ads API "
         "(account balances, all ads with full targeting &amp; schedules, daily &amp; 5-min stats, "
-        "monthly reports including deleted ads, full financial ledgers, audiences &amp; pixels) "
-        "and packages them for analysis.\n\n"
-        "Choose an action below or use /help to see all commands."
+        "monthly reports including deleted ads, full financial ledgers, audiences &amp; pixels).\n\n"
+        "✨ <b>Clean mode</b> (default) strips all-zero inactive time-series rows and always-empty CSV columns.\n"
+        "🗂️ <b>Raw mode</b> preserves every zero row and reference list for continuous time-series charting."
     )
     await _send_html(update, text, reply_markup=_main_menu_keyboard())
 
@@ -414,18 +454,25 @@ async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         return
     text = (
         "📖 <b>Available Commands</b>\n\n"
-        "• /report <code>[days]</code> — Executive summary + full ZIP bundle (default 90d)\n"
-        "• /export <code>[days]</code> — Download complete analysis ZIP (CSVs + JSON + MD)\n"
-        "• /export5m — Complete ZIP including 5-minute intraday stats (last 3d)\n"
-        "• /json <code>[days]</code> — Download full raw + enriched JSON file\n"
-        "• /csv — Download ads overview CSV (Excel-ready UTF-8)\n"
-        "• /account — Account balances, profile info &amp; API endpoint coverage\n"
+        "<b>Clean Reports (zero-activity rows &amp; empty cols removed):</b>\n"
+        "• /report <code>[days]</code> — Executive summary + clean ZIP (default 90d)\n"
+        "• /export <code>[days]</code> — Clean analysis ZIP (CSVs + JSON + MD)\n"
+        "• /export5m — Clean ZIP including 5-min intraday stats (last 3d)\n"
+        "• /json <code>[days]</code> — Clean JSON snapshot\n"
+        "• /stats <code>[days]</code> — Active daily stats table (default 14d)\n\n"
+        "<b>Raw Full Reports (all zero rows kept):</b>\n"
+        "• /report_raw <code>[days]</code> — Executive summary + full raw ZIP\n"
+        "• /export_raw <code>[days]</code> — Full raw ZIP with all zero rows &amp; cols\n"
+        "• /export5m_raw — Full raw ZIP + 5-min stats with all zero rows\n"
+        "• /json_raw <code>[days]</code> — Full raw JSON snapshot\n"
+        "• /stats_raw <code>[days]</code> — Daily stats including zero days\n\n"
+        "<b>Other Views:</b>\n"
+        "• /csv — Ads overview CSV (Excel-ready UTF-8)\n"
+        "• /account — Account balances, profile &amp; API coverage\n"
         "• /ads — All advertisements leaderboard with inspect buttons\n"
         "• /ad <code>&lt;id&gt;</code> — Deep dive into a specific ad (or /ad_66)\n"
-        "• /stats <code>[days]</code> — Account daily performance table (default 14d)\n"
         "• /monthly — Monthly totals across all active months (incl. deleted ads)\n"
-        "• /transactions — Account financial ledger summary\n"
-        "• /start — Show main button menu"
+        "• /transactions — Account financial ledger summary"
     )
     await _send_html(update, text, reply_markup=_main_menu_keyboard())
 
@@ -435,7 +482,15 @@ async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await _reject_unauthorized(update)
         return
     days = _parse_days(context.args, default=90)
-    await _run_full_report(update, context, days=days, include_5min=False, send_summary=True, send_zip=True)
+    await _run_full_report(update, context, days=days, include_5min=False, send_summary=True, send_zip=True, remove_zeros=True)
+
+
+async def cmd_report_raw(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update):
+        await _reject_unauthorized(update)
+        return
+    days = _parse_days(context.args, default=90)
+    await _run_full_report(update, context, days=days, include_5min=False, send_summary=True, send_zip=True, remove_zeros=False)
 
 
 async def cmd_export(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -443,7 +498,15 @@ async def cmd_export(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         await _reject_unauthorized(update)
         return
     days = _parse_days(context.args, default=90)
-    await _run_full_report(update, context, days=days, include_5min=False, send_summary=False, send_zip=True)
+    await _run_full_report(update, context, days=days, include_5min=False, send_summary=False, send_zip=True, remove_zeros=True)
+
+
+async def cmd_export_raw(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update):
+        await _reject_unauthorized(update)
+        return
+    days = _parse_days(context.args, default=90)
+    await _run_full_report(update, context, days=days, include_5min=False, send_summary=False, send_zip=True, remove_zeros=False)
 
 
 async def cmd_export5m(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -451,7 +514,15 @@ async def cmd_export5m(update: Update, context: ContextTypes.DEFAULT_TYPE) -> No
         await _reject_unauthorized(update)
         return
     days = _parse_days(context.args, default=30)
-    await _run_full_report(update, context, days=days, include_5min=True, send_summary=False, send_zip=True)
+    await _run_full_report(update, context, days=days, include_5min=True, send_summary=False, send_zip=True, remove_zeros=True)
+
+
+async def cmd_export5m_raw(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update):
+        await _reject_unauthorized(update)
+        return
+    days = _parse_days(context.args, default=30)
+    await _run_full_report(update, context, days=days, include_5min=True, send_summary=False, send_zip=True, remove_zeros=False)
 
 
 async def cmd_json(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -459,7 +530,15 @@ async def cmd_json(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _reject_unauthorized(update)
         return
     days = _parse_days(context.args, default=90)
-    await _run_json_export(update, context, days=days)
+    await _run_json_export(update, context, days=days, remove_zeros=True)
+
+
+async def cmd_json_raw(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update):
+        await _reject_unauthorized(update)
+        return
+    days = _parse_days(context.args, default=90)
+    await _run_json_export(update, context, days=days, remove_zeros=False)
 
 
 async def cmd_csv(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -508,7 +587,15 @@ async def cmd_stats(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
         await _reject_unauthorized(update)
         return
     days = _parse_days(context.args, default=14, max_days=60)
-    await _run_daily_stats(update, context, days=days)
+    await _run_daily_stats(update, context, days=days, remove_zeros=True)
+
+
+async def cmd_stats_raw(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update):
+        await _reject_unauthorized(update)
+        return
+    days = _parse_days(context.args, default=14, max_days=60)
+    await _run_daily_stats(update, context, days=days, remove_zeros=False)
 
 
 async def cmd_monthly(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -543,16 +630,19 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
 
     if action == "report":
         days = int(arg) if arg.isdigit() else 90
-        await _run_full_report(update, context, days=days, include_5min=False, send_summary=True, send_zip=True)
+        await _run_full_report(update, context, days=days, include_5min=False, send_summary=True, send_zip=True, remove_zeros=True)
     elif action == "export":
         days = int(arg) if arg.isdigit() else 90
-        await _run_full_report(update, context, days=days, include_5min=False, send_summary=False, send_zip=True)
+        await _run_full_report(update, context, days=days, include_5min=False, send_summary=False, send_zip=True, remove_zeros=True)
+    elif action == "export_raw":
+        days = int(arg) if arg.isdigit() else 90
+        await _run_full_report(update, context, days=days, include_5min=False, send_summary=False, send_zip=True, remove_zeros=False)
     elif action == "export5m":
         days = int(arg) if arg.isdigit() else 30
-        await _run_full_report(update, context, days=days, include_5min=True, send_summary=False, send_zip=True)
+        await _run_full_report(update, context, days=days, include_5min=True, send_summary=False, send_zip=True, remove_zeros=True)
     elif action == "json":
         days = int(arg) if arg.isdigit() else 90
-        await _run_json_export(update, context, days=days)
+        await _run_json_export(update, context, days=days, remove_zeros=True)
     elif action == "csv":
         await _run_csv_export(update, context)
     elif action == "ads":
@@ -561,7 +651,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await _run_single_ad(update, context, int(arg))
     elif action == "stats":
         days = int(arg) if arg.isdigit() else 14
-        await _run_daily_stats(update, context, days=days)
+        await _run_daily_stats(update, context, days=days, remove_zeros=True)
     elif action == "monthly":
         await _run_monthly(update, context)
     elif action == "transactions":
@@ -597,14 +687,19 @@ def build_application() -> Application:
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
     app.add_handler(CommandHandler("report", cmd_report))
+    app.add_handler(CommandHandler("report_raw", cmd_report_raw))
     app.add_handler(CommandHandler("export", cmd_export))
+    app.add_handler(CommandHandler("export_raw", cmd_export_raw))
     app.add_handler(CommandHandler("export5m", cmd_export5m))
+    app.add_handler(CommandHandler("export5m_raw", cmd_export5m_raw))
     app.add_handler(CommandHandler("json", cmd_json))
+    app.add_handler(CommandHandler("json_raw", cmd_json_raw))
     app.add_handler(CommandHandler("csv", cmd_csv))
     app.add_handler(CommandHandler("account", cmd_account))
     app.add_handler(CommandHandler("ads", cmd_ads))
     app.add_handler(CommandHandler("ad", cmd_ad))
     app.add_handler(CommandHandler("stats", cmd_stats))
+    app.add_handler(CommandHandler("stats_raw", cmd_stats_raw))
     app.add_handler(CommandHandler("monthly", cmd_monthly))
     app.add_handler(CommandHandler("transactions", cmd_transactions))
     app.add_handler(MessageHandler(filters.Regex(r"^/ad_\d+(?:@\w+)?$"), cmd_ad_shortcut))

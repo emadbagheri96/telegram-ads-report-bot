@@ -12,14 +12,58 @@ from typing import Any
 from config import TZ
 
 
-def _write_csv_bytes(rows: list[dict[str, Any]], fieldnames: list[str]) -> bytes:
+CORE_CSV_COLUMNS = {
+    "ad_id",
+    "title",
+    "ad_title",
+    "status",
+    "ad_status",
+    "date_utc",
+    "date_iso",
+    "month",
+    "currency",
+    "views",
+    "clicks",
+    "joins",
+    "actions",
+    "spent_budget",
+    "remaining_budget",
+    "cpm",
+    "amount",
+    "peer_type",
+}
+
+
+def _is_effectively_empty(val: Any) -> bool:
+    if val is None or val == "" or val == [] or val == {}:
+        return True
+    if isinstance(val, bool):
+        return False
+    if isinstance(val, (int, float)) and val == 0:
+        return True
+    return False
+
+
+def _write_csv_bytes(
+    rows: list[dict[str, Any]],
+    fieldnames: list[str],
+    drop_empty_cols: bool = False,
+) -> bytes:
     """Encode rows as UTF-8 with BOM so Persian/Unicode opens cleanly in Excel."""
+    active_fields = list(fieldnames)
+    if drop_empty_cols and rows:
+        active_fields = [
+            f
+            for f in fieldnames
+            if f in CORE_CSV_COLUMNS or any(not _is_effectively_empty(r.get(f)) for r in rows)
+        ]
+
     buf = io.StringIO()
-    writer = csv.DictWriter(buf, fieldnames=fieldnames, extrasaction="ignore")
+    writer = csv.DictWriter(buf, fieldnames=active_fields, extrasaction="ignore")
     writer.writeheader()
     for row in rows:
         cleaned = {}
-        for f in fieldnames:
+        for f in active_fields:
             val = row.get(f, "")
             if val is None:
                 val = ""
@@ -212,8 +256,11 @@ def build_markdown_summary(snapshot: dict[str, Any]) -> str:
 
 def build_export_zip(snapshot: dict[str, Any]) -> tuple[str, bytes]:
     """Package the complete snapshot into a ZIP archive containing JSON, CSVs, and Markdown."""
+    meta = snapshot.get("meta") or {}
+    clean_mode = bool(meta.get("remove_zeros", False))
+    tag = "clean" if clean_mode else "raw"
     ts_str = datetime.now(TZ).strftime("%Y%m%d_%H%M%S")
-    filename = f"telegram_ads_report_{ts_str}.zip"
+    filename = f"telegram_ads_{tag}_{ts_str}.zip"
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, mode="w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -228,7 +275,7 @@ def build_export_zip(snapshot: dict[str, Any]) -> tuple[str, bytes]:
 
         # 3. Ads overview CSV
         ad_fields, ad_rows = build_ads_csv_rows(snapshot.get("ads") or [])
-        zf.writestr("ads_overview.csv", _write_csv_bytes(ad_rows, ad_fields))
+        zf.writestr("ads_overview.csv", _write_csv_bytes(ad_rows, ad_fields, drop_empty_cols=clean_mode))
 
         # 4. Account daily stats CSV
         stat_fields = [
@@ -256,26 +303,26 @@ def build_export_zip(snapshot: dict[str, Any]) -> tuple[str, bytes]:
         ]
         zf.writestr(
             "account_daily_stats.csv",
-            _write_csv_bytes(snapshot.get("account_daily_stats") or [], stat_fields),
+            _write_csv_bytes(snapshot.get("account_daily_stats") or [], stat_fields, drop_empty_cols=clean_mode),
         )
 
         # 5. Per-ad daily stats CSV
         ad_stat_fields = ["ad_id", "ad_title", "ad_status"] + stat_fields
         zf.writestr(
             "ad_daily_stats.csv",
-            _write_csv_bytes(snapshot.get("ad_daily_stats") or [], ad_stat_fields),
+            _write_csv_bytes(snapshot.get("ad_daily_stats") or [], ad_stat_fields, drop_empty_cols=clean_mode),
         )
 
         # 6. Optional 5-min stats CSVs
         if snapshot.get("account_5min_stats"):
             zf.writestr(
                 "account_5min_stats.csv",
-                _write_csv_bytes(snapshot["account_5min_stats"], stat_fields),
+                _write_csv_bytes(snapshot["account_5min_stats"], stat_fields, drop_empty_cols=clean_mode),
             )
         if snapshot.get("ad_5min_stats"):
             zf.writestr(
                 "ad_5min_stats.csv",
-                _write_csv_bytes(snapshot["ad_5min_stats"], ad_stat_fields),
+                _write_csv_bytes(snapshot["ad_5min_stats"], ad_stat_fields, drop_empty_cols=clean_mode),
             )
 
         # 7. Monthly reports CSV (includes deleted ads)
@@ -301,7 +348,7 @@ def build_export_zip(snapshot: dict[str, Any]) -> tuple[str, bytes]:
         ]
         zf.writestr(
             "monthly_reports.csv",
-            _write_csv_bytes(snapshot.get("monthly_reports") or [], monthly_fields),
+            _write_csv_bytes(snapshot.get("monthly_reports") or [], monthly_fields, drop_empty_cols=clean_mode),
         )
 
         # 8. Account transactions CSV
@@ -318,7 +365,7 @@ def build_export_zip(snapshot: dict[str, Any]) -> tuple[str, bytes]:
         ]
         zf.writestr(
             "account_transactions.csv",
-            _write_csv_bytes(snapshot.get("account_transactions") or [], acct_tx_fields),
+            _write_csv_bytes(snapshot.get("account_transactions") or [], acct_tx_fields, drop_empty_cols=clean_mode),
         )
 
         # 9. Per-ad transactions CSV
@@ -335,7 +382,7 @@ def build_export_zip(snapshot: dict[str, Any]) -> tuple[str, bytes]:
         ]
         zf.writestr(
             "ad_transactions.csv",
-            _write_csv_bytes(snapshot.get("ad_transactions") or [], ad_tx_fields),
+            _write_csv_bytes(snapshot.get("ad_transactions") or [], ad_tx_fields, drop_empty_cols=clean_mode),
         )
 
         # 10. Optional audiences, pixel events, related accounts
@@ -345,6 +392,7 @@ def build_export_zip(snapshot: dict[str, Any]) -> tuple[str, bytes]:
                 _write_csv_bytes(
                     snapshot["audiences"],
                     ["audience_id", "title", "size", "ads_count", "created_date", "updated_date"],
+                    drop_empty_cols=clean_mode,
                 ),
             )
         if snapshot.get("pixel_events"):
@@ -362,6 +410,7 @@ def build_export_zip(snapshot: dict[str, Any]) -> tuple[str, bytes]:
                         "last_triggered_date",
                         "auto_created",
                     ],
+                    drop_empty_cols=clean_mode,
                 ),
             )
         if snapshot.get("related_accounts"):
@@ -370,6 +419,7 @@ def build_export_zip(snapshot: dict[str, Any]) -> tuple[str, bytes]:
                 _write_csv_bytes(
                     snapshot["related_accounts"],
                     ["account_id", "title", "currency", "spent_budget", "remaining_budget", "ads_budget"],
+                    drop_empty_cols=clean_mode,
                 ),
             )
 
@@ -377,13 +427,15 @@ def build_export_zip(snapshot: dict[str, Any]) -> tuple[str, bytes]:
 
 
 def build_json_export(snapshot: dict[str, Any]) -> tuple[str, bytes]:
+    clean_mode = bool((snapshot.get("meta") or {}).get("remove_zeros", False))
+    tag = "clean" if clean_mode else "raw"
     ts_str = datetime.now(TZ).strftime("%Y%m%d_%H%M%S")
-    filename = f"telegram_ads_full_{ts_str}.json"
+    filename = f"telegram_ads_{tag}_{ts_str}.json"
     return filename, json.dumps(snapshot, ensure_ascii=False, indent=2).encode("utf-8")
 
 
-def build_ads_csv_export(snapshot: dict[str, Any]) -> tuple[str, bytes]:
+def build_ads_csv_export(snapshot: dict[str, Any], clean_mode: bool = True) -> tuple[str, bytes]:
     ts_str = datetime.now(TZ).strftime("%Y%m%d_%H%M%S")
     filename = f"telegram_ads_overview_{ts_str}.csv"
     fields, rows = build_ads_csv_rows(snapshot.get("ads") or [])
-    return filename, _write_csv_bytes(rows, fields)
+    return filename, _write_csv_bytes(rows, fields, drop_empty_cols=clean_mode)

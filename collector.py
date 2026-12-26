@@ -251,11 +251,31 @@ async def _safe_call(coro: Any, coverage: dict[str, Any], name: str, default: An
         return default
 
 
+def is_zero_stat_row(row: dict[str, Any]) -> bool:
+    """Return True when a time-series stat row has zero activity and zero spend."""
+    return (
+        int(row.get("views") or 0) == 0
+        and int(row.get("opens") or 0) == 0
+        and int(row.get("clicks") or 0) == 0
+        and int(row.get("joins") or 0) == 0
+        and int(row.get("actions") or 0) == 0
+        and float(row.get("spent_budget") or 0.0) == 0.0
+    )
+
+
+def _filter_stat_rows(rows: list[dict[str, Any]], remove_zeros: bool) -> tuple[list[dict[str, Any]], int]:
+    if not remove_zeros:
+        return rows, 0
+    filtered = [r for r in rows if not is_zero_stat_row(r)]
+    return filtered, len(rows) - len(filtered)
+
+
 async def collect_full_snapshot(
     client: TelegramAdsClient,
     days: int = 90,
     include_5min: bool = False,
     include_reference_lists: bool = True,
+    remove_zeros: bool = True,
     account_id: str | None = None,
 ) -> dict[str, Any]:
     """Pull every available data point from the Telegram Ads API for analysis."""
@@ -444,10 +464,24 @@ async def collect_full_snapshot(
             }
         )
 
-    # 5. Aggregate summary metrics
+    # 5. Aggregate summary metrics BEFORE filtering zero rows (keeps exact 7d/30d calendar windows)
     period_totals = _aggregate_stats(account_daily_stats)
     last_7d_totals = _aggregate_stats(account_daily_stats[-7:])
     last_30d_totals = _aggregate_stats(account_daily_stats[-30:])
+
+    # 6. Optionally strip all-zero time-series rows to remove inactive/pre-creation noise
+    account_daily_stats, removed_acct_daily = _filter_stat_rows(account_daily_stats, remove_zeros)
+    ad_daily_stats, removed_ad_daily = _filter_stat_rows(ad_daily_stats, remove_zeros)
+    account_5min_stats, removed_acct_5m = _filter_stat_rows(account_5min_stats, remove_zeros)
+    ad_5min_stats, removed_ad_5m = _filter_stat_rows(ad_5min_stats, remove_zeros)
+
+    removed_zero_rows = {
+        "account_daily_stats": removed_acct_daily,
+        "ad_daily_stats": removed_ad_daily,
+        "account_5min_stats": removed_acct_5m,
+        "ad_5min_stats": removed_ad_5m,
+        "total_removed": removed_acct_daily + removed_ad_daily + removed_acct_5m + removed_ad_5m,
+    }
 
     all_ads_views = sum(int(a.get("views") or 0) for a in ads)
     all_ads_opens = sum(int(a.get("opens") or 0) for a in ads)
@@ -473,6 +507,8 @@ async def collect_full_snapshot(
             "timezone": str(TZ),
             "stats_days": days,
             "include_5min": include_5min,
+            "remove_zeros": remove_zeros,
+            "removed_zero_rows": removed_zero_rows,
             "fetch_duration_sec": elapsed,
             "api_coverage": coverage,
         },

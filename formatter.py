@@ -245,11 +245,26 @@ def format_ad_detail(
     return "\n".join(lines)
 
 
-def format_daily_stats(rows: list[dict[str, Any]], currency: str = "", days_label: int = 14) -> str:
+def format_daily_stats(
+    rows: list[dict[str, Any]],
+    currency: str = "",
+    days_label: int = 14,
+    remove_zeros: bool = True,
+) -> str:
     if not rows:
         return "📅 No daily statistics available for this period."
 
     recent = rows[-days_label:]
+    display_rows = recent
+    skipped = 0
+    if remove_zeros:
+        display_rows = [
+            r
+            for r in recent
+            if (int(r.get("views") or 0) > 0 or int(r.get("clicks") or 0) > 0 or float(r.get("spent_budget") or 0.0) > 0)
+        ]
+        skipped = len(recent) - len(display_rows)
+
     total_views = sum(int(r.get("views") or 0) for r in recent)
     total_clicks = sum(int(r.get("clicks") or 0) for r in recent)
     total_actions = sum(int(r.get("actions") or 0) for r in recent)
@@ -257,14 +272,22 @@ def format_daily_stats(rows: list[dict[str, Any]], currency: str = "", days_labe
     ctr = (total_clicks / total_views * 100.0) if total_views > 0 else None
     cpa = (total_spent / total_actions) if total_actions > 0 else None
 
+    header = f"📅 <b>Account Daily Stats (Last {len(recent)} Days)</b>"
+    if remove_zeros and skipped > 0:
+        header += f" — <i>{len(display_rows)} active, {skipped} zero days hidden</i>"
+
     lines = [
-        f"📅 <b>Account Daily Stats (Last {len(recent)} Days)</b>",
+        header,
         f"Total: <b>{fmt_num(total_spent, 4)} {esc(currency)}</b> | Views: <b>{fmt_int(total_views)}</b> | "
         f"Clicks: <b>{fmt_int(total_clicks)}</b> ({fmt_num(ctr, 2, '%')}) | Actions: <b>{fmt_int(total_actions)}</b> (CPA {fmt_num(cpa, 4)})",
-        "<pre>",
-        f"{'Date':10s} {'Views':>7s} {'Clk':>5s} {'Act':>4s} {'Spend':>8s}",
     ]
-    for r in reversed(recent):
+    if not display_rows:
+        lines.append("\n<i>No active days in this window. Use /stats_raw to view all zero rows.</i>")
+        return "\n".join(lines)
+
+    lines.append("<pre>")
+    lines.append(f"{'Date':10s} {'Views':>7s} {'Clk':>5s} {'Act':>4s} {'Spend':>8s}")
+    for r in reversed(display_rows):
         lines.append(
             f"{str(r.get('date_utc', ''))[:10]:10s} "
             f"{int(r.get('views') or 0):7d} "
@@ -273,6 +296,8 @@ def format_daily_stats(rows: list[dict[str, Any]], currency: str = "", days_labe
             f"{float(r.get('spent_budget') or 0.0):8.4f}"
         )
     lines.append("</pre>")
+    if remove_zeros and skipped > 0:
+        lines.append("<i>Tip: use /stats_raw to include zero-activity days.</i>")
     return "\n".join(lines)
 
 
