@@ -10,6 +10,14 @@ from datetime import datetime
 from typing import Any
 
 from config import TZ
+from i18n import (
+    fmt_int as i18n_fmt_int,
+    fmt_num as i18n_fmt_num,
+    normalize_lang,
+    t,
+    translate_api_error,
+    translate_status,
+)
 
 
 CORE_CSV_COLUMNS = {
@@ -74,14 +82,10 @@ def _write_csv_bytes(
     return buf.getvalue().encode("utf-8-sig")
 
 
-def _fmt(val: Any, decimals: int = 2, suffix: str = "") -> str:
+def _fmt(val: Any, decimals: int = 2, suffix: str = "", lang: str = "en") -> str:
     if val is None or val == "":
         return "—"
-    try:
-        num = float(val)
-        return f"{num:,.{decimals}f}{suffix}"
-    except (TypeError, ValueError):
-        return str(val)
+    return i18n_fmt_num(val, decimals=decimals, suffix=suffix, lang=lang)
 
 
 def build_ads_csv_rows(ads: list[dict[str, Any]]) -> tuple[list[str], list[dict[str, Any]]]:
@@ -158,7 +162,8 @@ def build_ads_csv_rows(ads: list[dict[str, Any]]) -> tuple[list[str], list[dict[
     return fields, rows
 
 
-def build_markdown_summary(snapshot: dict[str, Any]) -> str:
+def build_markdown_summary(snapshot: dict[str, Any], lang: str = "en") -> str:
+    lg = normalize_lang(lang)
     meta = snapshot.get("meta") or {}
     acct = snapshot.get("account") or {}
     info = snapshot.get("account_info") or {}
@@ -167,55 +172,79 @@ def build_markdown_summary(snapshot: dict[str, Any]) -> str:
     ads = snapshot.get("ads") or []
     monthly = snapshot.get("monthly_reports") or []
 
-    lines: list[str] = [
-        f"# Telegram Ads Full Report — {acct.get('title') or info.get('title') or 'Account'}",
+    acct_title = acct.get("title") or info.get("title") or t(lg, "summary.account_fallback")
+    bool_yes = "بله" if lg == "fa" else "Yes"
+    bool_no = "خیر" if lg == "fa" else "No"
+    status_counts = summary.get("ad_status_counts") or {}
+    statuses_str = ", ".join(
+        f"{translate_status(k, lg)}: {i18n_fmt_int(v, lg)}" for k, v in sorted(status_counts.items())
+    ) or "—"
+
+    lines: list[str] = []
+    if lg == "fa":
+        lines.extend(['<div dir="rtl">', ""])
+
+    lines.extend([
+        t(lg, "markdown.title", title=acct_title),
         "",
-        f"- **Generated:** {meta.get('generated_at_local', '')} (`{meta.get('timezone', 'UTC')}`)",
-        f"- **Account ID:** `{acct.get('account_id', '')}`",
-        f"- **Currency:** `{cur}`",
-        f"- **Stats Window:** Last {meta.get('stats_days', 0)} days (5-min included: {meta.get('include_5min', False)})",
+        t(lg, "markdown.generated", dt=meta.get("generated_at_local", ""), tz=meta.get("timezone", "UTC")),
+        t(lg, "markdown.account_id", val=acct.get("account_id", "")),
+        t(lg, "markdown.currency", val=cur),
+        t(
+            lg,
+            "markdown.window",
+            days=i18n_fmt_int(meta.get("stats_days", 0), lg),
+            has_5m=bool_yes if meta.get("include_5min") else bool_no,
+            clean=bool_yes if meta.get("remove_zeros") else bool_no,
+        ),
+    ])
+    removed_total = (meta.get("removed_zero_rows") or {}).get("total_removed", 0)
+    if meta.get("remove_zeros"):
+        lines.append(t(lg, "markdown.removed_note", count=i18n_fmt_int(removed_total, lg)))
+
+    lines.extend([
         "",
-        "## 1. Account Balances",
-        f"- **Total Spent (All-Time):** {_fmt(summary.get('account_spent_budget'), 4)} {cur}",
-        f"- **Remaining Account Balance:** {_fmt(summary.get('account_remaining_budget'), 4)} {cur}",
-        f"- **Allocated in Active/Paused Ads:** {_fmt(summary.get('account_ads_budget'), 4)} {cur}",
-        f"- **Total Current Ads:** {summary.get('total_ads', 0)} ({summary.get('ad_status_counts', {})})",
+        t(lg, "markdown.sec1"),
+        t(lg, "markdown.spent", val=_fmt(summary.get("account_spent_budget"), 4, lang=lg), cur=cur),
+        t(lg, "markdown.remaining", val=_fmt(summary.get("account_remaining_budget"), 4, lang=lg), cur=cur),
+        t(lg, "markdown.allocated", val=_fmt(summary.get("account_ads_budget"), 4, lang=lg), cur=cur),
+        t(lg, "markdown.total_ads", count=i18n_fmt_int(summary.get("total_ads", 0), lg), statuses=statuses_str),
         "",
-        "## 2. Period Performance Summary",
-        "| Window | Views | Clicks | CTR | Joins | Actions | CVR (Click→Act) | Spend | eCPM | CPC | CPA |",
+        t(lg, "markdown.sec2"),
+        t(lg, "markdown.sec2_header"),
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
-    ]
+    ])
 
     for label, key in [
-        ("Last 7 Days", "last_7d"),
-        ("Last 30 Days", "last_30d"),
-        (f"Last {meta.get('stats_days', 90)} Days", "period_total"),
-        ("Current Ads Lifetime", "current_ads_lifetime"),
+        (t(lg, "markdown.w_7d"), "last_7d"),
+        (t(lg, "markdown.w_30d"), "last_30d"),
+        (t(lg, "markdown.w_period", days=i18n_fmt_int(meta.get("stats_days", 90), lg)), "period_total"),
+        (t(lg, "markdown.w_life"), "current_ads_lifetime"),
     ]:
         s = summary.get(key) or {}
         lines.append(
-            f"| {label} | {int(s.get('views') or 0):,} | {int(s.get('clicks') or 0):,} "
-            f"| {_fmt(s.get('ctr_pct'), 2, '%')} | {int(s.get('joins') or 0):,} "
-            f"| {int(s.get('actions') or 0):,} | {_fmt(s.get('cvr_click_to_action_pct'), 2, '%')} "
-            f"| {_fmt(s.get('spent_budget'), 4)} {cur} | {_fmt(s.get('effective_cpm'), 4)} "
-            f"| {_fmt(s.get('cpc'), 5)} | {_fmt(s.get('cpa'), 4)} |"
+            f"| {label} | {i18n_fmt_int(s.get('views') or 0, lg)} | {i18n_fmt_int(s.get('clicks') or 0, lg)} "
+            f"| {_fmt(s.get('ctr_pct'), 2, '%', lang=lg)} | {i18n_fmt_int(s.get('joins') or 0, lg)} "
+            f"| {i18n_fmt_int(s.get('actions') or 0, lg)} | {_fmt(s.get('cvr_click_to_action_pct'), 2, '%', lang=lg)} "
+            f"| {_fmt(s.get('spent_budget'), 4, lang=lg)} {cur} | {_fmt(s.get('effective_cpm'), 4, lang=lg)} "
+            f"| {_fmt(s.get('cpc'), 5, lang=lg)} | {_fmt(s.get('cpa'), 4, lang=lg)} |"
         )
 
     lines.extend([
         "",
-        "## 3. Advertisements Overview",
-        "| ID | Title | Status | CPM | Spend | Rem. | Views | Clicks | CTR | Actions | CPA | eCPM |",
+        t(lg, "markdown.sec3"),
+        t(lg, "markdown.sec3_header"),
         "|---:|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
     for a in ads:
         k = a.get("kpis") or {}
         title = str(a.get("title") or "").replace("|", "\\|")
         lines.append(
-            f"| {a.get('ad_id')} | {title} | {a.get('status', '')} | {_fmt(a.get('cpm'), 3)} "
-            f"| {_fmt(a.get('spent_budget'), 4)} | {_fmt(a.get('remaining_budget'), 4)} "
-            f"| {int(a.get('views') or 0):,} | {int(a.get('clicks') or 0):,} "
-            f"| {_fmt(k.get('ctr_pct'), 2, '%')} | {int(a.get('actions') or 0):,} "
-            f"| {_fmt(k.get('cpa'), 4)} | {_fmt(k.get('effective_cpm'), 4)} |"
+            f"| {a.get('ad_id')} | {title} | {translate_status(a.get('status'), lg)} | {_fmt(a.get('cpm'), 3, lang=lg)} "
+            f"| {_fmt(a.get('spent_budget'), 4, lang=lg)} | {_fmt(a.get('remaining_budget'), 4, lang=lg)} "
+            f"| {i18n_fmt_int(a.get('views') or 0, lg)} | {i18n_fmt_int(a.get('clicks') or 0, lg)} "
+            f"| {_fmt(k.get('ctr_pct'), 2, '%', lang=lg)} | {i18n_fmt_int(a.get('actions') or 0, lg)} "
+            f"| {_fmt(k.get('cpa'), 4, lang=lg)} | {_fmt(k.get('effective_cpm'), 4, lang=lg)} |"
         )
 
     if monthly:
@@ -232,29 +261,33 @@ def build_markdown_summary(snapshot: dict[str, Any]) -> str:
 
         lines.extend([
             "",
-            "## 4. Monthly Totals (Including Deleted Ads)",
-            "| Month | Active Ads | Views | Clicks | CTR | Actions | Spend |",
+            t(lg, "markdown.sec4"),
+            t(lg, "markdown.sec4_header"),
             "|---|---:|---:|---:|---:|---:|---:|",
         ])
         for m in sorted(by_month.keys(), reverse=True):
             agg = by_month[m]
             ctr = (agg["clicks"] / agg["views"] * 100.0) if agg["views"] > 0 else None
             lines.append(
-                f"| {m} | {int(agg['ads'])} | {int(agg['views']):,} | {int(agg['clicks']):,} "
-                f"| {_fmt(ctr, 2, '%')} | {int(agg['actions']):,} | {_fmt(agg['spent'], 4)} {cur} |"
+                f"| {m} | {i18n_fmt_int(agg['ads'], lg)} | {i18n_fmt_int(agg['views'], lg)} | {i18n_fmt_int(agg['clicks'], lg)} "
+                f"| {_fmt(ctr, 2, '%', lang=lg)} | {i18n_fmt_int(agg['actions'], lg)} | {_fmt(agg['spent'], 4, lang=lg)} {cur} |"
             )
 
-    lines.extend(["", "## 5. API Coverage"])
+    lines.extend(["", t(lg, "markdown.sec5")])
     for ep, info_ep in (meta.get("api_coverage") or {}).items():
         if info_ep.get("ok"):
-            lines.append(f"- `{ep}`: OK ({info_ep})")
+            lines.append(t(lg, "markdown.ep_ok", ep=ep, info=info_ep))
         else:
-            lines.append(f"- `{ep}`: Unavailable (`{info_ep.get('error')}`)")
+            err_text = translate_api_error(info_ep.get("error"), lg)
+            lines.append(t(lg, "markdown.ep_err", ep=ep, err=err_text))
+
+    if lg == "fa":
+        lines.extend(["", "</div>"])
 
     return "\n".join(lines) + "\n"
 
 
-def build_export_zip(snapshot: dict[str, Any]) -> tuple[str, bytes]:
+def build_export_zip(snapshot: dict[str, Any], lang: str = "en") -> tuple[str, bytes]:
     """Package the complete snapshot into a ZIP archive containing JSON, CSVs, and Markdown."""
     meta = snapshot.get("meta") or {}
     clean_mode = bool(meta.get("remove_zeros", False))
@@ -270,8 +303,8 @@ def build_export_zip(snapshot: dict[str, Any]) -> tuple[str, bytes]:
             json.dumps(snapshot, ensure_ascii=False, indent=2).encode("utf-8"),
         )
 
-        # 2. Markdown executive summary
-        zf.writestr("summary.md", build_markdown_summary(snapshot).encode("utf-8"))
+        # 2. Markdown executive summary (localized in user's active language)
+        zf.writestr("summary.md", build_markdown_summary(snapshot, lang=lang).encode("utf-8"))
 
         # 3. Ads overview CSV
         ad_fields, ad_rows = build_ads_csv_rows(snapshot.get("ads") or [])

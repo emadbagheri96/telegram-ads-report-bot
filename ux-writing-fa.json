@@ -1,0 +1,49 @@
+{
+  "register": "shoma",
+  "digits": "fa",
+  "terms": {
+    "حساب کاربری": ["اکانت"],
+    "تنظیمات": ["پیکربندی", "آپشن"],
+    "لینک": ["پیوند"],
+    "ورود": ["لاگین", "لاگ‌این", "لاگ این"],
+    "خروج": ["لاگ‌اوت", "لاگ اوت"],
+    "جستجو": ["سرچ"],
+    "وب‌سایت": ["وبسایت", "وب سایت"],
+    "تبلیغ": ["ادز", "اد"]
+  },
+  "names": [
+    "Telegram",
+    "Telegram Ads",
+    "TON",
+    "EUR",
+    "XTR",
+    "API",
+    "ZIP",
+    "CSV",
+    "JSON",
+    "Markdown",
+    "UTF-8",
+    "BOM",
+    "Excel",
+    "Google Sheets",
+    "CTR",
+    "CVR",
+    "CPM",
+    "eCPM",
+    "CPC",
+    "CPA",
+    "CPJ",
+    "UTC",
+    "VPS",
+    "systemd",
+    "GitHub",
+    "BotFather",
+    "FLOOD_WAIT",
+    "Python",
+    "English"
+  ],
+  "ignore": [
+    ".venv/**",
+    "__pycache__/**"
+  ]
+}

@@ -49,6 +49,10 @@ def _parse_allowed_user_ids() -> set[int]:
 
 ALLOWED_USER_IDS: set[int] = _parse_allowed_user_ids()
 
+_raw_lang = os.environ.get("DEFAULT_LANG", "en").strip().lower()
+DEFAULT_LANG: str = _raw_lang if _raw_lang in {"en", "fa"} else "en"
+PREFS_PATH: Path = BASE_DIR / "user_prefs.json"
+
 
 def validate_config(require_bot: bool = True) -> None:
     missing: list[str] = []

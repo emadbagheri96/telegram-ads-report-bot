@@ -1,4 +1,4 @@
-"""Telegram bot interface for comprehensive Telegram Ads API reporting and exports."""
+"""Bilingual (EN / FA) Telegram bot for Telegram Ads API reporting and exports."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from typing import Any
 
 from telegram import BotCommand, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.constants import ChatAction, ParseMode
+from telegram.error import BadRequest
 from telegram.ext import (
     Application,
     CallbackQueryHandler,
@@ -21,68 +22,139 @@ from telegram.ext import (
 
 from ads_client import TelegramAdsAPIError, TelegramAdsClient
 from collector import collect_full_snapshot, enrich_ad, enrich_stat_row
-from config import ADS_API_BASE_URL, ALLOWED_USER_IDS, TELEGRAM_ADS_BOT_TOKEN, TELEGRAM_ADS_TOKEN
+from config import ADS_API_BASE_URL, ALLOWED_USER_IDS, DEFAULT_LANG, TELEGRAM_ADS_BOT_TOKEN, TELEGRAM_ADS_TOKEN
 from exporter import build_ads_csv_export, build_export_zip, build_json_export
 from formatter import (
     chunk_html,
     esc,
+    fmt_int,
+    fmt_num,
     format_account_details,
     format_ad_detail,
     format_ads_list,
     format_daily_stats,
     format_executive_summary,
+    format_guide,
+    format_help,
     format_monthly_reports,
     format_transactions_summary,
+    format_welcome,
 )
+from i18n import get_user_lang, normalize_lang, set_user_lang, t
 
 logger = logging.getLogger(__name__)
 
-BOT_COMMANDS = [
-    BotCommand("start", "Open main menu"),
-    BotCommand("report", "Clean summary + ZIP without zero rows [days]"),
-    BotCommand("export", "Clean analysis ZIP (no zero rows/empty cols) [days]"),
-    BotCommand("export5m", "Clean ZIP + 5-min intraday stats (no zeros)"),
-    BotCommand("export_raw", "Full raw ZIP keeping all zero rows & empty cols [days]"),
-    BotCommand("json", "Clean JSON snapshot (no zero rows) [days]"),
-    BotCommand("json_raw", "Raw JSON snapshot (with all zero rows) [days]"),
-    BotCommand("csv", "Download ads overview CSV"),
-    BotCommand("account", "Account balances, profile & API coverage"),
-    BotCommand("ads", "All ads performance leaderboard"),
-    BotCommand("ad", "Inspect a single ad by ID (/ad <id>)"),
-    BotCommand("stats", "Active daily stats (zero days hidden) [days]"),
-    BotCommand("stats_raw", "All daily stats including zero days [days]"),
-    BotCommand("monthly", "Monthly breakdown (incl. deleted ads)"),
-    BotCommand("transactions", "Account financial ledger summary"),
-    BotCommand("help", "Show all commands"),
-]
+COMMAND_ORDER = (
+    "start",
+    "report",
+    "export",
+    "export5m",
+    "export_raw",
+    "json",
+    "json_raw",
+    "csv",
+    "account",
+    "ads",
+    "ad",
+    "stats",
+    "stats_raw",
+    "monthly",
+    "transactions",
+    "guide",
+    "lang",
+    "help",
+)
 
 
-def _main_menu_keyboard() -> InlineKeyboardMarkup:
+def _other_lang(lang: str) -> str:
+    return "en" if normalize_lang(lang) == "fa" else "fa"
+
+
+def _active_lang(update: Update) -> str:
+    user = update.effective_user
+    return get_user_lang(user.id if user else None)
+
+
+def _build_commands(lang: str) -> list[BotCommand]:
+    lg = normalize_lang(lang)
+    return [BotCommand(cmd, t(lg, f"bot_commands.{cmd}")) for cmd in COMMAND_ORDER]
+
+
+def _main_menu_keyboard(lang: str) -> InlineKeyboardMarkup:
+    lg = normalize_lang(lang)
+    other = _other_lang(lg)
     return InlineKeyboardMarkup(
         [
             [
-                InlineKeyboardButton("✨ Clean Report + ZIP (no 0s)", callback_data="act:report:90"),
+                InlineKeyboardButton(t(lg, "buttons.clean_report"), callback_data="act:report:90"),
             ],
             [
-                InlineKeyboardButton("📦 Clean ZIP (30d)", callback_data="act:export:30"),
-                InlineKeyboardButton("📦 Clean ZIP (365d)", callback_data="act:export:365"),
-                InlineKeyboardButton("⏱️ Clean + 5m", callback_data="act:export5m:30"),
+                InlineKeyboardButton(t(lg, "buttons.clean_zip_30"), callback_data="act:export:30"),
+                InlineKeyboardButton(t(lg, "buttons.clean_zip_365"), callback_data="act:export:365"),
+                InlineKeyboardButton(t(lg, "buttons.clean_zip_5m"), callback_data="act:export5m:30"),
             ],
             [
-                InlineKeyboardButton("🗂️ Raw Full ZIP (with 0s)", callback_data="act:export_raw:90"),
-                InlineKeyboardButton("📄 Clean JSON", callback_data="act:json:90"),
+                InlineKeyboardButton(t(lg, "buttons.raw_zip"), callback_data="act:export_raw:90"),
+                InlineKeyboardButton(t(lg, "buttons.clean_json"), callback_data="act:json:90"),
             ],
             [
-                InlineKeyboardButton("📣 All Ads", callback_data="act:ads"),
-                InlineKeyboardButton("📅 Daily (14d)", callback_data="act:stats:14"),
-                InlineKeyboardButton("📆 Monthly", callback_data="act:monthly"),
+                InlineKeyboardButton(t(lg, "buttons.all_ads"), callback_data="act:ads"),
+                InlineKeyboardButton(t(lg, "buttons.daily_14"), callback_data="act:stats:14"),
+                InlineKeyboardButton(t(lg, "buttons.monthly"), callback_data="act:monthly"),
             ],
             [
-                InlineKeyboardButton("🧾 Ledger", callback_data="act:transactions"),
-                InlineKeyboardButton("👤 Account & API", callback_data="act:account"),
+                InlineKeyboardButton(t(lg, "buttons.ledger"), callback_data="act:transactions"),
+                InlineKeyboardButton(t(lg, "buttons.account"), callback_data="act:account"),
+            ],
+            [
+                InlineKeyboardButton(t(lg, "buttons.guide"), callback_data="act:guide"),
+                InlineKeyboardButton(t(lg, "buttons.switch_lang"), callback_data=f"act:lang:{other}:menu"),
             ],
         ]
     )
+
+
+def _view_keyboard(
+    lang: str,
+    view: str,
+    extra_rows: list[list[InlineKeyboardButton]] | None = None,
+) -> InlineKeyboardMarkup:
+    lg = normalize_lang(lang)
+    other = _other_lang(lg)
+    rows: list[list[InlineKeyboardButton]] = list(extra_rows or [])
+    rows.append(
+        [
+            InlineKeyboardButton(t(lg, "buttons.back_menu"), callback_data="act:menu"),
+            InlineKeyboardButton(t(lg, "buttons.switch_lang"), callback_data=f"act:lang:{other}:{view}"),
+        ]
+    )
+    return InlineKeyboardMarkup(rows)
+
+
+def _ads_keyboard(ads: list[dict[str, Any]], lang: str) -> InlineKeyboardMarkup:
+    lg = normalize_lang(lang)
+    extra: list[list[InlineKeyboardButton]] = []
+    row: list[InlineKeyboardButton] = []
+    for a in ads[:12]:
+        label = f"#{a['ad_id']} {str(a.get('title') or '')[:16]}"
+        row.append(InlineKeyboardButton(label, callback_data=f"act:ad:{a['ad_id']}"))
+        if len(row) == 2:
+            extra.append(row)
+            row = []
+    if row:
+        extra.append(row)
+    extra.append([InlineKeyboardButton(t(lg, "buttons.export_ads_csv"), callback_data="act:csv")])
+    return _view_keyboard(lg, "ads", extra)
+
+
+def _daily_keyboard(days: int, remove_zeros: bool, lang: str) -> InlineKeyboardMarkup:
+    lg = normalize_lang(lang)
+    toggle_btn = (
+        InlineKeyboardButton(t(lg, "buttons.show_zero_days"), callback_data=f"act:stats_raw:{days}")
+        if remove_zeros
+        else InlineKeyboardButton(t(lg, "buttons.hide_zero_days"), callback_data=f"act:stats:{days}")
+    )
+    return _view_keyboard(lg, "daily", [[toggle_btn]])
 
 
 def _is_authorized(update: Update) -> bool:
@@ -100,10 +172,11 @@ def _is_authorized(update: Update) -> bool:
 
 
 async def _reject_unauthorized(update: Update) -> None:
+    lang = _active_lang(update)
     if update.callback_query:
-        await update.callback_query.answer("Access denied.", show_alert=True)
+        await update.callback_query.answer(t(lang, "toast.access_denied"), show_alert=True)
     elif update.effective_message:
-        await update.effective_message.reply_text("⛔ This bot is private. Access denied.")
+        await update.effective_message.reply_text("⛔ " + t(lang, "errors.private_bot"))
 
 
 def _parse_days(args: list[str] | None, default: int = 90, max_days: int = 990) -> int:
@@ -118,6 +191,60 @@ def _parse_days(args: list[str] | None, default: int = 90, max_days: int = 990) 
 
 def _get_client(context: ContextTypes.DEFAULT_TYPE) -> TelegramAdsClient:
     return context.application.bot_data["ads_client"]
+
+
+def _cache_view(context: ContextTypes.DEFAULT_TYPE, view: str, data: dict[str, Any] | None = None) -> None:
+    context.user_data["last_view"] = {"view": view, "data": data or {}}
+
+
+def _render_cached_view(
+    view: str,
+    data: dict[str, Any],
+    lang: str,
+) -> tuple[str, InlineKeyboardMarkup]:
+    lg = normalize_lang(lang)
+    if view == "guide":
+        return format_guide(lg), _view_keyboard(lg, "guide")
+    if view == "help":
+        return format_help(lg), _view_keyboard(lg, "help")
+    if view == "summary" and data.get("snapshot"):
+        return format_executive_summary(data["snapshot"], lg), _view_keyboard(lg, "summary")
+    if view == "account" and data.get("snapshot"):
+        return format_account_details(data["snapshot"], lg), _view_keyboard(lg, "account")
+    if view == "ads" and "ads" in data:
+        return (
+            format_ads_list(data["ads"], currency=data.get("currency", ""), lang=lg),
+            _ads_keyboard(data["ads"], lg),
+        )
+    if view == "ad_detail" and data.get("ad"):
+        return (
+            format_ad_detail(data["ad"], data.get("daily", []), data.get("txs", []), lang=lg),
+            _view_keyboard(lg, "ad_detail"),
+        )
+    if view == "daily" and "rows" in data:
+        days = int(data.get("days", 14))
+        remove_zeros = bool(data.get("remove_zeros", True))
+        return (
+            format_daily_stats(
+                data["rows"],
+                currency=data.get("currency", ""),
+                days_label=days,
+                remove_zeros=remove_zeros,
+                lang=lg,
+            ),
+            _daily_keyboard(days, remove_zeros, lg),
+        )
+    if view == "monthly" and "rows" in data:
+        return (
+            format_monthly_reports(data["rows"], currency=data.get("currency", ""), lang=lg),
+            _view_keyboard(lg, "monthly"),
+        )
+    if view == "transactions" and "txs" in data:
+        return (
+            format_transactions_summary(data["txs"], currency=data.get("currency", ""), lang=lg),
+            _view_keyboard(lg, "transactions"),
+        )
+    return format_welcome(lg), _main_menu_keyboard(lg)
 
 
 async def _send_html(update: Update, text: str, reply_markup: InlineKeyboardMarkup | None = None) -> None:
@@ -135,6 +262,29 @@ async def _send_html(update: Update, text: str, reply_markup: InlineKeyboardMark
         )
 
 
+async def _edit_or_send_html(
+    update: Update,
+    text: str,
+    reply_markup: InlineKeyboardMarkup | None = None,
+) -> None:
+    query = update.callback_query
+    chunks = chunk_html(text)
+    if query and len(chunks) == 1:
+        try:
+            await query.edit_message_text(
+                text=chunks[0],
+                parse_mode=ParseMode.HTML,
+                disable_web_page_preview=True,
+                reply_markup=reply_markup,
+            )
+            return
+        except BadRequest as exc:
+            if "not modified" in str(exc).lower():
+                return
+            logger.debug("edit_message_text fallback: %s", exc)
+    await _send_html(update, text, reply_markup=reply_markup)
+
+
 async def _send_document(update: Update, filename: str, payload: bytes, caption: str) -> None:
     chat = update.effective_chat
     if not chat:
@@ -147,6 +297,13 @@ async def _send_document(update: Update, filename: str, payload: bytes, caption:
         caption=caption,
         parse_mode=ParseMode.HTML,
     )
+
+
+async def _show_error(status_msg: Any, lang: str, key: str, code: str | None = None, **kwargs: Any) -> None:
+    body = t(lang, key, **kwargs)
+    if code:
+        body += "\n" + t(lang, "errors.api_code_line", code=esc(code))
+    await status_msg.edit_text(body, parse_mode=ParseMode.HTML)
 
 
 # ── Core Action Runners ──────────────────────────────────────────────────────
@@ -164,10 +321,17 @@ async def _run_full_report(
     chat = update.effective_chat
     if not chat:
         return
-    mode_label = "clean (no zero rows)" if remove_zeros else "raw (incl. all zero rows)"
+    lang = _active_lang(update)
+    mode_label = t(lang, "loading.mode_clean" if remove_zeros else "loading.mode_raw")
+    extra_5m = t(lang, "loading.extra_5m") if include_5min else ""
     status_msg = await chat.send_message(
-        f"⏳ Collecting Telegram Ads data — {mode_label} ({days}d daily"
-        f"{' + 3d 5-min' if include_5min else ''})..."
+        t(
+            lang,
+            "loading.collecting_report",
+            mode=mode_label,
+            days=fmt_int(days, lang),
+            extra_5m=extra_5m,
+        )
     )
     await chat.send_action(ChatAction.TYPING)
 
@@ -183,36 +347,60 @@ async def _run_full_report(
         await status_msg.delete()
 
         if send_summary:
-            await _send_html(update, format_executive_summary(snapshot), reply_markup=_main_menu_keyboard())
+            _cache_view(context, "summary", {"snapshot": snapshot})
+            await _send_html(
+                update,
+                format_executive_summary(snapshot, lang=lang),
+                reply_markup=_view_keyboard(lang, "summary"),
+            )
 
         if send_zip:
             await chat.send_action(ChatAction.UPLOAD_DOCUMENT)
-            filename, zip_bytes = build_export_zip(snapshot)
+            filename, zip_bytes = build_export_zip(snapshot, lang=lang)
             meta = snapshot.get("meta") or {}
             removed = (meta.get("removed_zero_rows") or {}).get("total_removed", 0)
             mode_note = (
-                f"✨ Clean mode: <b>{removed:,}</b> zero-activity rows &amp; empty cols removed"
+                t(lang, "captions.zip_clean", removed=fmt_int(removed, lang))
                 if remove_zeros
-                else "🗂️ Raw mode: all zero-activity rows &amp; reference lists kept"
+                else t(lang, "captions.zip_raw")
             )
-            caption = (
-                f"📦 <b>Telegram Ads Analysis Bundle</b>\n"
-                f"{mode_note}\n"
-                f"• Ads: <b>{len(snapshot.get('ads') or [])}</b> | "
-                f"Active daily rows: <b>{len(snapshot.get('ad_daily_stats') or [])}</b> | "
-                f"Monthly rows: <b>{len(snapshot.get('monthly_reports') or [])}</b>\n"
-                f"• Account txs: <b>{len(snapshot.get('account_transactions') or [])}</b> | "
-                f"Ad txs: <b>{len(snapshot.get('ad_transactions') or [])}</b>\n"
-                f"• Includes: <code>full_report.json</code>, <code>summary.md</code>, UTF-8 CSVs"
-                f"{' (incl. 5-min)' if include_5min else ''}\n"
-                f"• Fetched in {meta.get('fetch_duration_sec', 0)}s ({len(zip_bytes) / 1024:.1f} KB)"
+            caption = "\n".join(
+                [
+                    t(lang, "captions.zip_title"),
+                    mode_note,
+                    t(
+                        lang,
+                        "captions.zip_counts",
+                        ads=fmt_int(len(snapshot.get("ads") or []), lang),
+                        daily=fmt_int(len(snapshot.get("ad_daily_stats") or []), lang),
+                        monthly=fmt_int(len(snapshot.get("monthly_reports") or []), lang),
+                    ),
+                    t(
+                        lang,
+                        "captions.zip_txs",
+                        acct_txs=fmt_int(len(snapshot.get("account_transactions") or []), lang),
+                        ad_txs=fmt_int(len(snapshot.get("ad_transactions") or []), lang),
+                    ),
+                    t(
+                        lang,
+                        "captions.zip_contents",
+                        extra_5m=t(lang, "captions.zip_extra_5m") if include_5min else "",
+                    ),
+                    t(
+                        lang,
+                        "captions.zip_footer",
+                        sec=fmt_num(meta.get("fetch_duration_sec", 0), 2, lang=lang),
+                        kb=fmt_num(len(zip_bytes) / 1024, 1, lang=lang),
+                    ),
+                ]
             )
             await _send_document(update, filename, zip_bytes, caption)
     except TelegramAdsAPIError as exc:
-        await status_msg.edit_text(f"❌ Telegram Ads API error: {exc}")
-    except Exception as exc:
+        logger.warning("Telegram Ads API error during report: %s", exc)
+        await _show_error(status_msg, lang, "errors.api_error", code=exc.code)
+    except Exception:
         logger.exception("Error generating full report")
-        await status_msg.edit_text(f"❌ Failed to generate report: {exc}")
+        await _show_error(status_msg, lang, "errors.report_failed")
 
 
 async def _run_json_export(
@@ -224,8 +412,11 @@ async def _run_json_export(
     chat = update.effective_chat
     if not chat:
         return
-    mode_label = "clean (no zeros)" if remove_zeros else "raw (with zeros)"
-    status_msg = await chat.send_message(f"⏳ Fetching {mode_label} JSON snapshot ({days}d)...")
+    lang = _active_lang(update)
+    mode_label = t(lang, "loading.mode_clean" if remove_zeros else "loading.mode_raw")
+    status_msg = await chat.send_message(
+        t(lang, "loading.fetching_json", mode=mode_label, days=fmt_int(days, lang))
+    )
     try:
         client = _get_client(context)
         snapshot = await collect_full_snapshot(
@@ -239,23 +430,37 @@ async def _run_json_export(
         removed = ((snapshot.get("meta") or {}).get("removed_zero_rows") or {}).get("total_removed", 0)
         await status_msg.delete()
         await chat.send_action(ChatAction.UPLOAD_DOCUMENT)
-        extra = f", {removed:,} zero rows removed" if remove_zeros else ", all zero rows kept"
-        await _send_document(
-            update,
-            filename,
-            data,
-            f"📄 <b>Telegram Ads JSON Snapshot</b> ({days}d{extra}, {len(data) / 1024:.1f} KB)",
+        caption = (
+            t(
+                lang,
+                "captions.json_clean",
+                days=fmt_int(days, lang),
+                removed=fmt_int(removed, lang),
+                kb=fmt_num(len(data) / 1024, 1, lang=lang),
+            )
+            if remove_zeros
+            else t(
+                lang,
+                "captions.json_raw",
+                days=fmt_int(days, lang),
+                kb=fmt_num(len(data) / 1024, 1, lang=lang),
+            )
         )
-    except Exception as exc:
+        await _send_document(update, filename, data, caption)
+    except TelegramAdsAPIError as exc:
+        logger.warning("Telegram Ads API error during JSON export: %s", exc)
+        await _show_error(status_msg, lang, "errors.api_error", code=exc.code)
+    except Exception:
         logger.exception("Error generating JSON export")
-        await status_msg.edit_text(f"❌ Failed to export JSON: {exc}")
+        await _show_error(status_msg, lang, "errors.json_failed")
 
 
 async def _run_csv_export(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat = update.effective_chat
     if not chat:
         return
-    status_msg = await chat.send_message("⏳ Fetching ads overview CSV...")
+    lang = _active_lang(update)
+    status_msg = await chat.send_message(t(lang, "loading.fetching_csv"))
     try:
         client = _get_client(context)
         ads_raw = await client.get_all_ads(return_target=True, enrich_by_id=True)
@@ -268,73 +473,79 @@ async def _run_csv_export(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
             update,
             filename,
             data,
-            f"📊 <b>Ads Overview CSV</b> ({len(ads)} ads, UTF-8 BOM for Excel)",
+            t(lang, "captions.csv_overview", count=fmt_int(len(ads), lang)),
         )
-    except Exception as exc:
+    except TelegramAdsAPIError as exc:
+        logger.warning("Telegram Ads API error during CSV export: %s", exc)
+        await _show_error(status_msg, lang, "errors.api_error", code=exc.code)
+    except Exception:
         logger.exception("Error generating CSV export")
-        await status_msg.edit_text(f"❌ Failed to export CSV: {exc}")
+        await _show_error(status_msg, lang, "errors.csv_failed")
 
 
 async def _run_account(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat = update.effective_chat
     if not chat:
         return
-    status_msg = await chat.send_message("⏳ Checking account details & API coverage...")
+    lang = _active_lang(update)
+    status_msg = await chat.send_message(t(lang, "loading.checking_account"))
     try:
         client = _get_client(context)
         snapshot = await collect_full_snapshot(client=client, days=7, include_5min=False, include_reference_lists=True)
         await status_msg.delete()
-        await _send_html(update, format_account_details(snapshot), reply_markup=_main_menu_keyboard())
-    except Exception as exc:
+        _cache_view(context, "account", {"snapshot": snapshot})
+        await _send_html(
+            update,
+            format_account_details(snapshot, lang=lang),
+            reply_markup=_view_keyboard(lang, "account"),
+        )
+    except TelegramAdsAPIError as exc:
+        logger.warning("Telegram Ads API error during account check: %s", exc)
+        await _show_error(status_msg, lang, "errors.api_error", code=exc.code)
+    except Exception:
         logger.exception("Error fetching account details")
-        await status_msg.edit_text(f"❌ Failed to fetch account details: {exc}")
+        await _show_error(status_msg, lang, "errors.account_failed")
 
 
 async def _run_ads(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat = update.effective_chat
     if not chat:
         return
-    status_msg = await chat.send_message("⏳ Fetching all advertisements...")
+    lang = _active_lang(update)
+    status_msg = await chat.send_message(t(lang, "loading.fetching_ads"))
     try:
         client = _get_client(context)
         acct = await client.get_current_account()
         ads_raw = await client.get_all_ads(return_target=True, enrich_by_id=True)
         ads = [enrich_ad(a) for a in ads_raw]
         ads.sort(key=lambda a: float(a.get("spent_budget") or 0.0), reverse=True)
+        currency = str(acct.get("currency") or "")
         await status_msg.delete()
-
-        buttons: list[list[InlineKeyboardButton]] = []
-        row: list[InlineKeyboardButton] = []
-        for a in ads[:12]:
-            label = f"#{a['ad_id']} {str(a.get('title') or '')[:18]}"
-            row.append(InlineKeyboardButton(label, callback_data=f"act:ad:{a['ad_id']}"))
-            if len(row) == 2:
-                buttons.append(row)
-                row = []
-        if row:
-            buttons.append(row)
-        buttons.append([InlineKeyboardButton("📊 Export Ads CSV", callback_data="act:csv")])
-
+        _cache_view(context, "ads", {"ads": ads, "currency": currency})
         await _send_html(
             update,
-            format_ads_list(ads, currency=str(acct.get("currency") or "")),
-            reply_markup=InlineKeyboardMarkup(buttons),
+            format_ads_list(ads, currency=currency, lang=lang),
+            reply_markup=_ads_keyboard(ads, lang),
         )
-    except Exception as exc:
+    except TelegramAdsAPIError as exc:
+        logger.warning("Telegram Ads API error during ads fetch: %s", exc)
+        await _show_error(status_msg, lang, "errors.api_error", code=exc.code)
+    except Exception:
         logger.exception("Error fetching ads")
-        await status_msg.edit_text(f"❌ Failed to fetch ads: {exc}")
+        await _show_error(status_msg, lang, "errors.ads_failed")
 
 
 async def _run_single_ad(update: Update, context: ContextTypes.DEFAULT_TYPE, ad_id: int) -> None:
     chat = update.effective_chat
     if not chat:
         return
-    status_msg = await chat.send_message(f"⏳ Loading details for Ad #{ad_id}...")
+    lang = _active_lang(update)
+    status_msg = await chat.send_message(t(lang, "loading.loading_ad", ad_id=fmt_int(ad_id, lang)))
     try:
         client = _get_client(context)
         ad_raw = await client.get_ad_by_id(ad_id, return_target=True)
         if not ad_raw:
-            await status_msg.edit_text(f"❌ Ad #{ad_id} not found.")
+            await _show_error(status_msg, lang, "errors.ad_not_found", ad_id=fmt_int(ad_id, lang))
             return
         ad = enrich_ad(ad_raw)
         now_ts = int(time.time())
@@ -343,17 +554,25 @@ async def _run_single_ad(update: Update, context: ContextTypes.DEFAULT_TYPE, ad_
         daily = [enrich_stat_row(r) for r in daily_raw]
         txs = [
             {
-                **t,
-                "peer_type": (t.get("peer") or {}).get("type", ""),
-                "peer_views": (t.get("peer") or {}).get("views", ""),
+                **t_row,
+                "peer_type": (t_row.get("peer") or {}).get("type", ""),
+                "peer_views": (t_row.get("peer") or {}).get("views", ""),
             }
-            for t in txs_raw
+            for t_row in txs_raw
         ]
         await status_msg.delete()
-        await _send_html(update, format_ad_detail(ad, daily, txs))
-    except Exception as exc:
+        _cache_view(context, "ad_detail", {"ad": ad, "daily": daily, "txs": txs})
+        await _send_html(
+            update,
+            format_ad_detail(ad, daily, txs, lang=lang),
+            reply_markup=_view_keyboard(lang, "ad_detail"),
+        )
+    except TelegramAdsAPIError as exc:
+        logger.warning("Telegram Ads API error fetching ad %s: %s", ad_id, exc)
+        await _show_error(status_msg, lang, "errors.api_error", code=exc.code)
+    except Exception:
         logger.exception("Error fetching single ad %s", ad_id)
-        await status_msg.edit_text(f"❌ Failed to fetch Ad #{ad_id}: {exc}")
+        await _show_error(status_msg, lang, "errors.ad_failed", ad_id=fmt_int(ad_id, lang))
 
 
 async def _run_daily_stats(
@@ -365,69 +584,98 @@ async def _run_daily_stats(
     chat = update.effective_chat
     if not chat:
         return
-    status_msg = await chat.send_message(f"⏳ Fetching last {days} days of account stats...")
+    lang = _active_lang(update)
+    status_msg = await chat.send_message(t(lang, "loading.fetching_daily", days=fmt_int(days, lang)))
     try:
         client = _get_client(context)
         acct = await client.get_current_account()
         now_ts = int(time.time())
         raw = await client.get_account_stats(now_ts - days * 86400, now_ts, interval=86400)
         rows = [enrich_stat_row(r) for r in raw]
+        currency = str(acct.get("currency") or "")
         await status_msg.delete()
+        _cache_view(
+            context,
+            "daily",
+            {"rows": rows, "currency": currency, "days": days, "remove_zeros": remove_zeros},
+        )
         await _send_html(
             update,
             format_daily_stats(
                 rows,
-                currency=str(acct.get("currency") or ""),
+                currency=currency,
                 days_label=days,
                 remove_zeros=remove_zeros,
+                lang=lang,
             ),
+            reply_markup=_daily_keyboard(days, remove_zeros, lang),
         )
-    except Exception as exc:
+    except TelegramAdsAPIError as exc:
+        logger.warning("Telegram Ads API error fetching daily stats: %s", exc)
+        await _show_error(status_msg, lang, "errors.api_error", code=exc.code)
+    except Exception:
         logger.exception("Error fetching daily stats")
-        await status_msg.edit_text(f"❌ Failed to fetch daily stats: {exc}")
+        await _show_error(status_msg, lang, "errors.stats_failed")
 
 
 async def _run_monthly(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat = update.effective_chat
     if not chat:
         return
-    status_msg = await chat.send_message("⏳ Fetching monthly reports across all active months...")
+    lang = _active_lang(update)
+    status_msg = await chat.send_message(t(lang, "loading.fetching_monthly"))
     try:
         client = _get_client(context)
         snapshot = await collect_full_snapshot(client=client, days=7, include_5min=False, include_reference_lists=False)
         await status_msg.delete()
         cur = str((snapshot.get("account") or {}).get("currency") or "")
-        await _send_html(update, format_monthly_reports(snapshot.get("monthly_reports") or [], currency=cur))
-    except Exception as exc:
+        rows = snapshot.get("monthly_reports") or []
+        _cache_view(context, "monthly", {"rows": rows, "currency": cur})
+        await _send_html(
+            update,
+            format_monthly_reports(rows, currency=cur, lang=lang),
+            reply_markup=_view_keyboard(lang, "monthly"),
+        )
+    except TelegramAdsAPIError as exc:
+        logger.warning("Telegram Ads API error fetching monthly reports: %s", exc)
+        await _show_error(status_msg, lang, "errors.api_error", code=exc.code)
+    except Exception:
         logger.exception("Error fetching monthly reports")
-        await status_msg.edit_text(f"❌ Failed to fetch monthly reports: {exc}")
+        await _show_error(status_msg, lang, "errors.monthly_failed")
 
 
 async def _run_transactions(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     chat = update.effective_chat
     if not chat:
         return
-    status_msg = await chat.send_message("⏳ Fetching complete account transaction ledger...")
+    lang = _active_lang(update)
+    status_msg = await chat.send_message(t(lang, "loading.fetching_tx"))
     try:
         client = _get_client(context)
         acct = await client.get_current_account()
         txs_raw = await client.get_all_account_transactions()
         txs = [
             {
-                **t,
-                "peer_type": (t.get("peer") or {}).get("type", ""),
-                "peer_ad_title": (t.get("peer") or {}).get("ad_title", ""),
+                **t_row,
+                "peer_type": (t_row.get("peer") or {}).get("type", ""),
+                "peer_ad_title": (t_row.get("peer") or {}).get("ad_title", ""),
             }
-            for t in txs_raw
+            for t_row in txs_raw
         ]
+        currency = str(acct.get("currency") or "")
         await status_msg.delete()
+        _cache_view(context, "transactions", {"txs": txs, "currency": currency})
         await _send_html(
             update,
-            format_transactions_summary(txs, currency=str(acct.get("currency") or "")),
+            format_transactions_summary(txs, currency=currency, lang=lang),
+            reply_markup=_view_keyboard(lang, "transactions"),
         )
-    except Exception as exc:
+    except TelegramAdsAPIError as exc:
+        logger.warning("Telegram Ads API error fetching transactions: %s", exc)
+        await _show_error(status_msg, lang, "errors.api_error", code=exc.code)
+    except Exception:
         logger.exception("Error fetching transactions")
-        await status_msg.edit_text(f"❌ Failed to fetch transactions: {exc}")
+        await _show_error(status_msg, lang, "errors.tx_failed")
 
 
 # ── Command Handlers ─────────────────────────────────────────────────────────
@@ -437,44 +685,42 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_authorized(update):
         await _reject_unauthorized(update)
         return
-    text = (
-        "📊 <b>Telegram Ads Analytics &amp; Report Bot</b>\n\n"
-        "Pulls <b>every available metric</b> from the official Telegram Ads API "
-        "(account balances, all ads with full targeting &amp; schedules, daily &amp; 5-min stats, "
-        "monthly reports including deleted ads, full financial ledgers, audiences &amp; pixels).\n\n"
-        "✨ <b>Clean mode</b> (default) strips all-zero inactive time-series rows and always-empty CSV columns.\n"
-        "🗂️ <b>Raw mode</b> preserves every zero row and reference list for continuous time-series charting."
-    )
-    await _send_html(update, text, reply_markup=_main_menu_keyboard())
+    lang = _active_lang(update)
+    _cache_view(context, "menu")
+    await _send_html(update, format_welcome(lang), reply_markup=_main_menu_keyboard(lang))
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_authorized(update):
         await _reject_unauthorized(update)
         return
-    text = (
-        "📖 <b>Available Commands</b>\n\n"
-        "<b>Clean Reports (zero-activity rows &amp; empty cols removed):</b>\n"
-        "• /report <code>[days]</code> — Executive summary + clean ZIP (default 90d)\n"
-        "• /export <code>[days]</code> — Clean analysis ZIP (CSVs + JSON + MD)\n"
-        "• /export5m — Clean ZIP including 5-min intraday stats (last 3d)\n"
-        "• /json <code>[days]</code> — Clean JSON snapshot\n"
-        "• /stats <code>[days]</code> — Active daily stats table (default 14d)\n\n"
-        "<b>Raw Full Reports (all zero rows kept):</b>\n"
-        "• /report_raw <code>[days]</code> — Executive summary + full raw ZIP\n"
-        "• /export_raw <code>[days]</code> — Full raw ZIP with all zero rows &amp; cols\n"
-        "• /export5m_raw — Full raw ZIP + 5-min stats with all zero rows\n"
-        "• /json_raw <code>[days]</code> — Full raw JSON snapshot\n"
-        "• /stats_raw <code>[days]</code> — Daily stats including zero days\n\n"
-        "<b>Other Views:</b>\n"
-        "• /csv — Ads overview CSV (Excel-ready UTF-8)\n"
-        "• /account — Account balances, profile &amp; API coverage\n"
-        "• /ads — All advertisements leaderboard with inspect buttons\n"
-        "• /ad <code>&lt;id&gt;</code> — Deep dive into a specific ad (or /ad_66)\n"
-        "• /monthly — Monthly totals across all active months (incl. deleted ads)\n"
-        "• /transactions — Account financial ledger summary"
-    )
-    await _send_html(update, text, reply_markup=_main_menu_keyboard())
+    lang = _active_lang(update)
+    _cache_view(context, "help")
+    await _send_html(update, format_help(lang), reply_markup=_view_keyboard(lang, "help"))
+
+
+async def cmd_guide(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update):
+        await _reject_unauthorized(update)
+        return
+    lang = _active_lang(update)
+    _cache_view(context, "guide")
+    await _send_html(update, format_guide(lang), reply_markup=_view_keyboard(lang, "guide"))
+
+
+async def cmd_lang(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    if not _is_authorized(update):
+        await _reject_unauthorized(update)
+        return
+    user = update.effective_user
+    current = get_user_lang(user.id if user else None)
+    arg = context.args[0].strip().lower() if context.args else ""
+    target = arg if arg in {"en", "fa"} else _other_lang(current)
+    if user:
+        set_user_lang(user.id, target)
+    _cache_view(context, "menu")
+    text = f"✅ <b>{esc(t(target, 'toast.lang_switched'))}</b>\n\n{format_welcome(target)}"
+    await _send_html(update, text, reply_markup=_main_menu_keyboard(target))
 
 
 async def cmd_report(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -566,8 +812,9 @@ async def cmd_ad(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     if not _is_authorized(update):
         await _reject_unauthorized(update)
         return
+    lang = _active_lang(update)
     if not context.args or not context.args[0].isdigit():
-        await _send_html(update, "Usage: <code>/ad &lt;ad_id&gt;</code> (for example, <code>/ad 66</code>).")
+        await _send_html(update, t(lang, "errors.ad_usage"))
         return
     await _run_single_ad(update, context, int(context.args[0]))
 
@@ -619,16 +866,40 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     query = update.callback_query
     if not query or not query.data:
         return
-    await query.answer()
 
     parts = query.data.split(":")
     if len(parts) < 2 or parts[0] != "act":
+        await query.answer()
         return
 
     action = parts[1]
     arg = parts[2] if len(parts) > 2 else ""
 
-    if action == "report":
+    if action == "lang":
+        target = normalize_lang(arg if arg in {"en", "fa"} else _other_lang(_active_lang(update)))
+        view = parts[3] if len(parts) > 3 else "menu"
+        user = update.effective_user
+        if user:
+            set_user_lang(user.id, target)
+        await query.answer(t(target, "toast.lang_switched"))
+
+        cached = context.user_data.get("last_view") or {}
+        cached_data = cached.get("data", {}) if cached.get("view") == view else {}
+        text, markup = _render_cached_view(view, cached_data, target)
+        await _edit_or_send_html(update, text, reply_markup=markup)
+        return
+
+    await query.answer()
+
+    if action == "menu":
+        lang = _active_lang(update)
+        _cache_view(context, "menu")
+        await _edit_or_send_html(update, format_welcome(lang), reply_markup=_main_menu_keyboard(lang))
+    elif action == "guide":
+        lang = _active_lang(update)
+        _cache_view(context, "guide")
+        await _edit_or_send_html(update, format_guide(lang), reply_markup=_view_keyboard(lang, "guide"))
+    elif action == "report":
         days = int(arg) if arg.isdigit() else 90
         await _run_full_report(update, context, days=days, include_5min=False, send_summary=True, send_zip=True, remove_zeros=True)
     elif action == "export":
@@ -652,6 +923,9 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
     elif action == "stats":
         days = int(arg) if arg.isdigit() else 14
         await _run_daily_stats(update, context, days=days, remove_zeros=True)
+    elif action == "stats_raw":
+        days = int(arg) if arg.isdigit() else 14
+        await _run_daily_stats(update, context, days=days, remove_zeros=False)
     elif action == "monthly":
         await _run_monthly(update, context)
     elif action == "transactions":
@@ -665,7 +939,7 @@ async def _post_init(app: Application) -> None:
         token=TELEGRAM_ADS_TOKEN,
         base_url=ADS_API_BASE_URL,
     )
-    await app.bot.set_my_commands(BOT_COMMANDS)
+    await app.bot.set_my_commands(_build_commands(DEFAULT_LANG))
     me = await app.bot.get_me()
     logger.info("Telegram Ads Report Bot started as @%s (id=%s)", me.username, me.id)
 
@@ -686,6 +960,8 @@ def build_application() -> Application:
     )
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("help", cmd_help))
+    app.add_handler(CommandHandler("guide", cmd_guide))
+    app.add_handler(CommandHandler("lang", cmd_lang))
     app.add_handler(CommandHandler("report", cmd_report))
     app.add_handler(CommandHandler("report_raw", cmd_report_raw))
     app.add_handler(CommandHandler("export", cmd_export))
